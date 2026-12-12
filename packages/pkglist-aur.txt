@@ -1,2 +1,4 @@
+omafinance
+omafinance-debug
 prowlarr-bin
 tradingview
