@@ -26,6 +26,8 @@ import xml.etree.ElementTree as ET
 import time
 import tempfile
 import atexit
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 LIVE_UDP_TRACKERS = [
@@ -77,6 +79,9 @@ Options:
   \033[1;33m-i, --interactive\033[0m      Interactively choose episode file from season pack
   \033[1;33m--min-seeds <num>\033[0m      Minimum live seeders required (default: 2)
   \033[1;33m--all\033[0m                  Include dead (0-seed) and 1-seed torrents
+  \033[1;33m-t, --since <window>\033[0m   Filter by upload recency: day, week, month, year, 3d, 2w, 6m, YYYY-MM-DD, all
+  \033[1;33m--sort <mode>\033[0m          Sort results by 'health' (default) or 'newest'
+  \033[1;33m--newest\033[0m               Shorthand for --sort newest
   \033[1;33m--no-probe\033[0m             Skip automatic TCP peer-reachability probe on top 5
   \033[1;33m--probe-top <num>\033[0m      Number of top results to auto-probe (default: 5)
   \033[1;33m--prowlarr\033[0m             Open Prowlarr Indexers web UI in your browser
@@ -90,6 +95,8 @@ Examples:
   watchtv "Bad Sisters S01"
   watchtv "Bad Sisters S01" -p             (Play entire season as MPV playlist!)
   watchtv "Severance S01" -e 3             (Select Episode 3 directly)
+  watchtv "masterclass" --since month      (Only uploads from the last 30 days)
+  watchtv "masterclass" -t week --newest   (This week's uploads, newest first)
   watchtv "Grey's Anatomy"                 (Apostrophes & punctuation cleaned automatically!)
 
 Tips for Best Results:
@@ -269,6 +276,164 @@ def calculate_match_score(release_name, query, target_episode=None):
 
     return score
 
+MIN_VALID_EPOCH = 946684800  # 2000-01-01T00:00:00Z
+SINCE_PRESETS = (None, "day", "week", "month", "year")
+_NAMED_WINDOWS_SECONDS = {
+    "today": (86400, "day"),
+    "day": (86400, "day"),
+    "daily": (86400, "day"),
+    "week": (7 * 86400, "week"),
+    "weekly": (7 * 86400, "week"),
+    "month": (30 * 86400, "month"),
+    "monthly": (30 * 86400, "month"),
+    "year": (365 * 86400, "year"),
+    "yearly": (365 * 86400, "year"),
+}
+_UNIT_SECONDS = {
+    "h": 3600, "hr": 3600, "hrs": 3600,
+    "d": 86400,
+    "w": 7 * 86400, "wk": 7 * 86400,
+    "m": 30 * 86400, "mo": 30 * 86400,
+    "y": 365 * 86400, "yr": 365 * 86400,
+}
+
+def parse_timestamp(value):
+    """Normalize a provider timestamp (Unix epoch, ISO-8601, or RFC 2822) to UTC epoch int."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        ts = int(value)
+        if ts > 10_000_000_000:
+            ts //= 1000
+        return ts if ts >= MIN_VALID_EPOCH else None
+    raw = str(value).strip()
+    if not raw or raw == "0":
+        return None
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", raw):
+        try:
+            ts = int(float(raw))
+        except ValueError:
+            return None
+        if ts > 10_000_000_000:
+            ts //= 1000
+        return ts if ts >= MIN_VALID_EPOCH else None
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = int(dt.timestamp())
+        return ts if ts >= MIN_VALID_EPOCH else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = int(dt.timestamp())
+            return ts if ts >= MIN_VALID_EPOCH else None
+    except (TypeError, ValueError, IndexError):
+        pass
+    return None
+
+def parse_since(spec, now=None):
+    """Parse --since / interactive time filter into (cutoff_epoch, canonical_label)."""
+    if spec is None:
+        return None, None
+    cleaned = str(spec).strip().lower()
+    if not cleaned or cleaned in ("all", "any", "clear", "none", "0"):
+        return None, None
+    now_ts = int(time.time() if now is None else now)
+    if cleaned in _NAMED_WINDOWS_SECONDS:
+        delta, label = _NAMED_WINDOWS_SECONDS[cleaned]
+        return now_ts - delta, label
+    m = re.fullmatch(r"(\d+)\s*(h|hr|hrs|d|w|wk|mo|m|y|yr)", cleaned)
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2)
+        if amount <= 0:
+            return None, None
+        return now_ts - amount * _UNIT_SECONDS[unit], f"{amount}{unit}"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
+        try:
+            dt = datetime.strptime(cleaned, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return int(dt.timestamp()), cleaned
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{spec}'. Expected YYYY-MM-DD.") from exc
+    raise ValueError(
+        f"Invalid time filter '{spec}'. Use: day, week, month, year, "
+        f"a duration (e.g. 24h, 3d, 2w, 6m), YYYY-MM-DD, or 'all'."
+    )
+
+def format_age(uploaded_at, now=None):
+    """Format a UTC epoch timestamp as a compact age string (5h, 3d, 2w, 4mo, 2y, or -)."""
+    if uploaded_at is None or uploaded_at < MIN_VALID_EPOCH:
+        return "-"
+    now_ts = int(time.time() if now is None else now)
+    diff = max(0, now_ts - uploaded_at)
+    if diff < 3600:
+        return f"{max(1, diff // 60)}m"
+    if diff < 86400:
+        return f"{diff // 3600}h"
+    days = diff // 86400
+    if days < 14:
+        return f"{days}d"
+    if days < 60:
+        return f"{days // 7}w"
+    if days < 365:
+        return f"{days // 30}mo"
+    return f"{days // 365}y"
+
+def next_since_preset(current_label):
+    if current_label in SINCE_PRESETS:
+        idx = SINCE_PRESETS.index(current_label)
+        return SINCE_PRESETS[(idx + 1) % len(SINCE_PRESETS)]
+    return None
+
+def filter_by_since(items, since_cutoff):
+    if since_cutoff is None:
+        return list(items)
+    return [
+        it for it in items
+        if it.get("uploaded_at") is not None and it["uploaded_at"] >= since_cutoff
+    ]
+
+def sort_results(items, sort_by="health"):
+    if sort_by == "newest":
+        return sorted(
+            items,
+            key=lambda it: (
+                it.get("uploaded_at") is not None,
+                it.get("uploaded_at") or 0,
+                calculate_rank_score(it),
+            ),
+            reverse=True,
+        )
+    return sorted(items, key=calculate_rank_score, reverse=True)
+
+def _compute_view(all_results, min_seeds, show_all_seeds=False, since_cutoff=None, sort_by="health"):
+    date_matched = filter_by_since(all_results, since_cutoff)
+    older_hidden = max(0, len(all_results) - len(date_matched))
+    date_sorted = sort_results(date_matched, sort_by=sort_by)
+
+    seed_filtered = [it for it in date_sorted if get_effective_seeders(it) >= min_seeds]
+    low_seed_hidden = max(0, len(date_sorted) - len(seed_filtered))
+    used_seed_fallback = False
+
+    if show_all_seeds:
+        active = date_sorted
+    elif seed_filtered:
+        active = seed_filtered
+    elif date_sorted:
+        used_seed_fallback = True
+        nonzero = [it for it in date_sorted if get_effective_seeders(it) >= 1]
+        active = nonzero if nonzero else date_sorted
+    else:
+        active = []
+
+    return active, low_seed_hidden, older_hidden, used_seed_fallback
+
 def fetch_apibay(query, target_episode=None):
     try:
         url = f"https://apibay.org/q.php?q={urllib.parse.quote(query)}"
@@ -297,15 +462,16 @@ def fetch_apibay(query, target_episode=None):
                             "size": int(item.get("size", 0) or 0),
                             "score": score,
                             "source": "TPB",
+                            "uploaded_at": parse_timestamp(item.get("added")),
                         })
                 return results
     except Exception:
         pass
     return []
 
-def fetch_solidtorrents(query, target_episode=None):
+def fetch_solidtorrents(query, target_episode=None, sort="seeders"):
     try:
-        url = f"https://solidtorrents.to/api/v1/search?q={urllib.parse.quote(query)}&sort=seeders"
+        url = f"https://solidtorrents.to/api/v1/search?q={urllib.parse.quote(query)}&sort={sort}"
         req = urllib.request.Request(
             url,
             headers={
@@ -331,6 +497,9 @@ def fetch_solidtorrents(query, target_episode=None):
                         "size": int(item.get("size", 0) or 0),
                         "score": score,
                         "source": "Solid",
+                        "uploaded_at": parse_timestamp(
+                            item.get("createdAt") or item.get("imported") or item.get("date")
+                        ),
                     })
             return results
     except Exception:
@@ -380,6 +549,7 @@ def fetch_eztv(query, target_episode=None):
                         "size": int(item.get("size_bytes", 0) or 0),
                         "score": score,
                         "source": "EZTV",
+                        "uploaded_at": parse_timestamp(item.get("date_released_unix")),
                     })
             return results
     except Exception:
@@ -414,19 +584,20 @@ def fetch_torrents_csv(query, target_episode=None):
                         "size": int(item.get("size_bytes", 0) or 0),
                         "score": score,
                         "source": "TorrentsCSV",
+                        "uploaded_at": parse_timestamp(item.get("created_unix")),
                     })
             return results
     except Exception:
         pass
     return []
 
-def fetch_knaben(query, target_episode=None):
-    """Query Knaben open JSON meta-search API sorted by seeders."""
+def fetch_knaben(query, target_episode=None, order_by="seeders"):
+    """Query Knaben open JSON meta-search API sorted by seeders or date."""
     try:
         payload = json.dumps({
             "query": query,
             "size": 100,
-            "order_by": "seeders",
+            "order_by": order_by,
             "order_direction": "desc",
             "hide_unsafe": True,
         }).encode("utf-8")
@@ -462,6 +633,7 @@ def fetch_knaben(query, target_episode=None):
                         "size": int(item.get("bytes", 0) or 0),
                         "score": score,
                         "source": "Knaben",
+                        "uploaded_at": parse_timestamp(item.get("date")),
                     })
             return results
     except Exception:
@@ -524,6 +696,9 @@ def fetch_yts(query, target_episode=None):
                                 "size": int(t.get("size_bytes", 0) or 0),
                                 "score": score,
                                 "source": "YTS",
+                                "uploaded_at": parse_timestamp(
+                                    t.get("date_uploaded_unix") or t.get("date_uploaded")
+                                ),
                             })
                 return results
         except Exception:
@@ -559,6 +734,7 @@ def fetch_nyaa(query, target_episode=None):
                         "size": parse_size_to_bytes(item.findtext(f"{nyaa_ns}size")),
                         "score": score,
                         "source": "Nyaa",
+                        "uploaded_at": parse_timestamp(item.findtext("pubDate")),
                     })
             return results
     except Exception:
@@ -1028,6 +1204,7 @@ def _fetch_prowlarr_one_indexer(base_url, api_key, idx_id, idx_name, query, targ
                     "size": int(item.get("size", 0) or 0),
                     "score": score,
                     "source": src,
+                    "uploaded_at": parse_timestamp(item.get("publishDate")),
                 })
         return results
     except Exception:
@@ -1077,20 +1254,22 @@ def _query_all_providers(q, target_episode=None, use_prowlarr=True, prowlarr_onl
     tasks = []
     if not prowlarr_only:
         tasks.extend([
-            (fetch_apibay, q, target_episode),
-            (fetch_solidtorrents, q, target_episode),
-            (fetch_torrents_csv, q, target_episode),
-            (fetch_yts, q, target_episode),
-            (fetch_nyaa, q, target_episode),
-            (fetch_eztv, q, target_episode),
-            (fetch_knaben, q, target_episode),
+            (fetch_apibay, (q, target_episode), {}),
+            (fetch_solidtorrents, (q, target_episode), {"sort": "seeders"}),
+            (fetch_solidtorrents, (q, target_episode), {"sort": "date"}),
+            (fetch_torrents_csv, (q, target_episode), {}),
+            (fetch_yts, (q, target_episode), {}),
+            (fetch_nyaa, (q, target_episode), {}),
+            (fetch_eztv, (q, target_episode), {}),
+            (fetch_knaben, (q, target_episode), {"order_by": "seeders"}),
+            (fetch_knaben, (q, target_episode), {"order_by": "date"}),
         ])
     if use_prowlarr or prowlarr_only:
-        tasks.append((fetch_prowlarr, q, target_episode))
+        tasks.append((fetch_prowlarr, (q, target_episode), {}))
     if not tasks:
         return all_results
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as executor:
-        futures = [executor.submit(fn, q_arg, ep_arg) for fn, q_arg, ep_arg in tasks]
+        futures = [executor.submit(fn, *fargs, **fkwargs) for fn, fargs, fkwargs in tasks]
         for f in concurrent.futures.as_completed(futures):
             try:
                 res = f.result()
@@ -1100,7 +1279,17 @@ def _query_all_providers(q, target_episode=None, use_prowlarr=True, prowlarr_onl
                 pass
     return all_results
 
-def search_torrents(query, target_episode=None, min_seeds=2, probe_top=5, no_probe=False, use_prowlarr=True, prowlarr_only=False):
+def search_torrents(
+    query,
+    target_episode=None,
+    min_seeds=2,
+    probe_top=5,
+    no_probe=False,
+    use_prowlarr=True,
+    prowlarr_only=False,
+    since_cutoff=None,
+    sort_by="health",
+):
     variants = generate_search_variants(query)
     all_results = _query_all_providers(
         variants[0], target_episode, use_prowlarr=use_prowlarr, prowlarr_only=prowlarr_only,
@@ -1138,6 +1327,11 @@ def search_torrents(query, target_episode=None, min_seeds=2, probe_top=5, no_pro
                 existing["magnet"] = item["magnet"]
             if not existing.get("download_url") and dl:
                 existing["download_url"] = dl
+            item_ts = item.get("uploaded_at")
+            if item_ts is not None:
+                ex_ts = existing.get("uploaded_at")
+                if ex_ts is None or item_ts < ex_ts:
+                    existing["uploaded_at"] = item_ts
             src = item.get("source") or ""
             if src and src not in (existing.get("source") or ""):
                 existing["source"] = f"{existing.get('source', '')},{src}".strip(",")
@@ -1152,12 +1346,13 @@ def search_torrents(query, target_episode=None, min_seeds=2, probe_top=5, no_pro
     print("\r\033[K", end="")
 
     deduped.sort(key=calculate_rank_score, reverse=True)
-    visible = [it for it in deduped if get_effective_seeders(it) >= min_seeds]
-    used_fallback = False
-    if not visible and deduped:
-        used_fallback = True
-        nonzero = [it for it in deduped if get_effective_seeders(it) >= 1]
-        visible = nonzero if nonzero else list(deduped)
+    visible, _, _, used_fallback = _compute_view(
+        deduped,
+        min_seeds=min_seeds,
+        show_all_seeds=False,
+        since_cutoff=since_cutoff,
+        sort_by=sort_by,
+    )
 
     if not no_probe and probe_top > 0 and visible:
         to_probe = visible[:probe_top]
@@ -1165,7 +1360,7 @@ def search_torrents(query, target_episode=None, min_seeds=2, probe_top=5, no_pro
         sys.stdout.flush()
         probe_items(to_probe)
         print("\r\033[K", end="")
-        visible.sort(key=calculate_rank_score, reverse=True)
+        visible = sort_results(visible, sort_by=sort_by)
         deduped.sort(key=calculate_rank_score, reverse=True)
 
     return visible, deduped, used_fallback
@@ -1704,10 +1899,36 @@ def browse_torrent_pack(selected, torrent_path, files, save_dir, use_peerflix, t
             continue
         print(f"\033[1;31mInvalid choice. Enter 0-{len(selectable)-1}, '/query', {'\'p\', ' if videos else ''}'a', 'b', or 'q'.\033[0m")
 
-def display_results_table(results, display_limit, hidden_count=0, min_seeds=2, showing_all=False):
+def display_results_table(
+    results,
+    display_limit,
+    hidden_count=0,
+    min_seeds=2,
+    showing_all=False,
+    since_label=None,
+    sort_by="health",
+    older_hidden=0,
+):
     term_width = shutil.get_terminal_size((100, 24)).columns
-    line = "─" * min(term_width - 2, 118)
-    print(f" {'#':<3}  {'HEALTH':<7}  {'SEED':>6}  {'LEECH':>5}   {'SIZE':>9}   {'NAME'}")
+    line = "─" * min(term_width - 2, 124)
+
+    status_bits = []
+    if since_label:
+        status_bits.append(f"\033[1;36mSince: {since_label}\033[0m")
+    if sort_by == "newest":
+        status_bits.append("\033[1;33mSort: Newest\033[0m")
+    if status_bits:
+        print(" " + "  •  ".join(status_bits))
+
+    if not results:
+        if since_label and older_hidden > 0:
+            print(
+                f" \033[1;33m0 results found within '{since_label}' ({older_hidden} older/undated available).\033[0m"
+            )
+            print(" \033[0;90mEnter 't' to cycle time filter, 't month' / 't year' to widen, or 't all' to show all.\033[0m")
+        return 0
+
+    print(f" {'#':<3}  {'HEALTH':<7}  {'SEED':>6}  {'LEECH':>5}   {'SIZE':>9}  {'AGE':>5}   {'NAME'}")
     print(f" {line}")
 
     max_display = min(len(results), max(1, display_limit))
@@ -1716,6 +1937,7 @@ def display_results_table(results, display_limit, hidden_count=0, min_seeds=2, s
         seeds = get_effective_seeders(item)
         leechers = get_effective_leechers(item)
         size_str = format_size(item.get("size", 0))
+        age_str = format_age(item.get("uploaded_at"))
         name = item.get("name", "Unknown")
         _code, health_badge = classify_health(item)
 
@@ -1729,11 +1951,13 @@ def display_results_table(results, display_limit, hidden_count=0, min_seeds=2, s
         else:
             seed_color = f"\033[0;31m{seed_str:>6}\033[0m"
 
-        print(f" \033[1;37m{idx:<3}\033[0m  {health_badge}  {seed_color}  \033[0;90m{leechers:>5}\033[0m   {size_str:>9}   {highlight_name(name)}")
+        print(f" \033[1;37m{idx:<3}\033[0m  {health_badge}  {seed_color}  \033[0;90m{leechers:>5}\033[0m   {size_str:>9}  \033[0;36m{age_str:>5}\033[0m   {highlight_name(name)}")
 
     print(f" {line}")
     if len(results) > max_display:
         print(f" \033[0;90mShowing {max_display} of {len(results)} results (enter 'm' to show more).\033[0m")
+    if older_hidden > 0 and since_label:
+        print(f" \033[0;90mFiltered out {older_hidden} older/undated result(s) (since: {since_label}). Enter 't' to cycle or 't all' to clear.\033[0m")
     if hidden_count > 0 and not showing_all:
         print(f" \033[0;90mFiltered out {hidden_count} dead/low-seed result(s) (< {min_seeds} live seeds). Enter 'z' to show all, or 'v' to probe more rows.\033[0m")
     elif showing_all and min_seeds > 0:
@@ -1801,6 +2025,8 @@ def main():
     target_episode = None
     playlist_mode = False
     use_peerflix = False
+    since_spec = None
+    sort_by = "health"
     query_parts = []
 
     i = 1
@@ -1874,9 +2100,40 @@ def main():
         elif arg in ["--peerflix"]:
             use_peerflix = True
             i += 1
+        elif arg in ["-t", "--since"] and i + 1 < len(sys.argv):
+            since_spec = sys.argv[i + 1]
+            i += 2
+        elif arg.startswith("--since="):
+            since_spec = arg.split("=", 1)[1]
+            i += 1
+        elif arg in ["--sort"] and i + 1 < len(sys.argv):
+            val = sys.argv[i + 1].strip().lower()
+            if val in ("health", "newest"):
+                sort_by = val
+            else:
+                print(f"\033[1;31mInvalid --sort value '{val}'. Use 'health' or 'newest'.\033[0m")
+                sys.exit(2)
+            i += 2
+        elif arg.startswith("--sort="):
+            val = arg.split("=", 1)[1].strip().lower()
+            if val in ("health", "newest"):
+                sort_by = val
+            else:
+                print(f"\033[1;31mInvalid --sort value '{val}'. Use 'health' or 'newest'.\033[0m")
+                sys.exit(2)
+            i += 1
+        elif arg in ["--newest"]:
+            sort_by = "newest"
+            i += 1
         else:
             query_parts.append(arg)
             i += 1
+
+    try:
+        since_cutoff, since_label = parse_since(since_spec)
+    except ValueError as exc:
+        print(f"\033[1;31m{exc}\033[0m")
+        sys.exit(2)
 
     effective_min_seeds = 0 if include_dead else min_seeds
     meta_dir = Path(tempfile.mkdtemp(prefix="watchtv-meta-"))
@@ -1912,13 +2169,15 @@ def main():
                 no_probe=no_probe,
                 use_prowlarr=use_prowlarr,
                 prowlarr_only=prowlarr_only,
+                since_cutoff=since_cutoff,
+                sort_by=sort_by,
             )
         except Exception as e:
             print(f"\033[1;31mError searching index: {e}\033[0m")
             clean_query = ""
             continue
 
-        if not visible_results:
+        if not all_results:
             print(f"\033[1;33mNo results found for \"{clean_query}\".\033[0m")
             print("Tip: Try searching with fewer words or omitting years/resolutions.")
             clean_query = ""
@@ -1928,20 +2187,36 @@ def main():
             print(f"\033[1;33m⚠ No results met >= {effective_min_seeds} live seeders; showing remaining low-seed results.\033[0m\n")
 
         show_all_seeds = include_dead
-        active_results = all_results if show_all_seeds else visible_results
-        hidden_count = max(0, len(all_results) - len(visible_results))
-        current_limit = max(1, limit)
-        max_display = display_results_table(
-            active_results, current_limit,
-            hidden_count=hidden_count, min_seeds=effective_min_seeds, showing_all=show_all_seeds,
+        active_results, hidden_count, older_hidden, _ = _compute_view(
+            all_results,
+            min_seeds=effective_min_seeds,
+            show_all_seeds=show_all_seeds,
+            since_cutoff=since_cutoff,
+            sort_by=sort_by,
         )
+        current_limit = max(1, limit)
+
+        def _redraw():
+            return display_results_table(
+                active_results,
+                current_limit,
+                hidden_count=hidden_count,
+                min_seeds=effective_min_seeds,
+                showing_all=show_all_seeds,
+                since_label=since_label,
+                sort_by=sort_by,
+                older_hidden=older_hidden,
+            )
+
+        max_display = _redraw()
 
         while True:
             try:
                 more_hint = "  |  [m] More" if len(active_results) > max_display else ""
+                sel_hint = f"Select # (0-{max_display-1}) or '<#>p' playlist  |  " if max_display > 0 else ""
                 prompt_str = (
-                    f"\n\033[1;36mSelect # (0-{max_display-1}) or '<#>p' playlist  "
-                    f"|  [v [#]] Verify  |  [z] Low-seed  |  [/query] Search{more_hint}  |  [r] Redraw  |  [q] Quit:\033[0m "
+                    f"\n\033[1;36m{sel_hint}[v [#]] Verify  |  [t [win]] Time  |  [o] Sort  "
+                    f"|  [z] Low-seed  |  [/query] Search{more_hint}  |  [r] Redraw  |  [q] Quit:\033[0m "
                 )
                 choice = input(prompt_str).strip()
             except (KeyboardInterrupt, EOFError):
@@ -1958,18 +2233,53 @@ def main():
                 open_prowlarr_ui()
                 continue
             if low == "r":
-                max_display = display_results_table(
-                    active_results, current_limit,
-                    hidden_count=hidden_count, min_seeds=effective_min_seeds, showing_all=show_all_seeds,
+                max_display = _redraw()
+                continue
+            if low == "o" or low.startswith("sort"):
+                sort_arg = low[4:].strip() if low.startswith("sort") else ""
+                if sort_arg in ("health", "newest"):
+                    sort_by = sort_arg
+                else:
+                    sort_by = "newest" if sort_by == "health" else "health"
+                active_results, hidden_count, older_hidden, _ = _compute_view(
+                    all_results,
+                    min_seeds=effective_min_seeds,
+                    show_all_seeds=show_all_seeds,
+                    since_cutoff=since_cutoff,
+                    sort_by=sort_by,
                 )
+                max_display = _redraw()
+                continue
+            if low == "t" or low.startswith("t "):
+                t_arg = choice[1:].strip() if len(choice) > 1 else ""
+                if not t_arg:
+                    next_preset = next_since_preset(since_label)
+                    since_cutoff, since_label = parse_since(next_preset)
+                else:
+                    try:
+                        since_cutoff, since_label = parse_since(t_arg)
+                    except ValueError as exc:
+                        print(f"\033[1;31m{exc}\033[0m")
+                        continue
+                active_results, hidden_count, older_hidden, _ = _compute_view(
+                    all_results,
+                    min_seeds=effective_min_seeds,
+                    show_all_seeds=show_all_seeds,
+                    since_cutoff=since_cutoff,
+                    sort_by=sort_by,
+                )
+                max_display = _redraw()
                 continue
             if low == "z":
                 show_all_seeds = not show_all_seeds
-                active_results = all_results if show_all_seeds else visible_results
-                max_display = display_results_table(
-                    active_results, current_limit,
-                    hidden_count=hidden_count, min_seeds=effective_min_seeds, showing_all=show_all_seeds,
+                active_results, hidden_count, older_hidden, _ = _compute_view(
+                    all_results,
+                    min_seeds=effective_min_seeds,
+                    show_all_seeds=show_all_seeds,
+                    since_cutoff=since_cutoff,
+                    sort_by=sort_by,
                 )
+                max_display = _redraw()
                 continue
             if low == "v" or low.startswith("v ") or (low.startswith("v") and low[1:].isdigit()):
                 v_arg = low[1:].strip()
@@ -1980,29 +2290,20 @@ def main():
                         sys.stdout.flush()
                         probe_items([active_results[v_idx]], force=True)
                         print("\r\033[K", end="")
-                        max_display = display_results_table(
-                            active_results, current_limit,
-                            hidden_count=hidden_count, min_seeds=effective_min_seeds, showing_all=show_all_seeds,
-                        )
+                        max_display = _redraw()
                     else:
                         print(f"\033[1;31mInvalid row for verify. Enter 0-{max_display-1}.\033[0m")
-                else:
+                elif max_display > 0:
                     sys.stdout.write(f"\r\033[1;34m⏳ Probing peer reachability for {max_display} visible results...\033[0m")
                     sys.stdout.flush()
                     probe_items(active_results[:max_display])
                     print("\r\033[K", end="")
-                    active_results.sort(key=calculate_rank_score, reverse=True)
-                    max_display = display_results_table(
-                        active_results, current_limit,
-                        hidden_count=hidden_count, min_seeds=effective_min_seeds, showing_all=show_all_seeds,
-                    )
+                    active_results = sort_results(active_results, sort_by=sort_by)
+                    max_display = _redraw()
                 continue
             if low == "m" and len(active_results) > max_display:
                 current_limit += 25
-                max_display = display_results_table(
-                    active_results, current_limit,
-                    hidden_count=hidden_count, min_seeds=effective_min_seeds, showing_all=show_all_seeds,
-                )
+                max_display = _redraw()
                 continue
             if choice.startswith("/") and len(choice) > 1:
                 clean_query = sanitize_query([choice[1:]])
@@ -2030,10 +2331,7 @@ def main():
                 )
                 if torrent_path is None or files is None:
                     selected["session_failed"] = True
-                    max_display = display_results_table(
-                        active_results, current_limit,
-                        hidden_count=hidden_count, min_seeds=effective_min_seeds, showing_all=show_all_seeds,
-                    )
+                    max_display = _redraw()
                     continue
 
                 action = browse_torrent_pack(
@@ -2047,12 +2345,9 @@ def main():
                 )
                 if action == "quit":
                     sys.exit(0)
-                max_display = display_results_table(
-                    active_results, current_limit,
-                    hidden_count=hidden_count, min_seeds=effective_min_seeds, showing_all=show_all_seeds,
-                )
+                max_display = _redraw()
             else:
-                print(f"\033[1;31mInvalid choice. Enter 0-{max_display-1}, '<#>p', 'v [#]', 'z', '/new search', 'r', or 'q'.\033[0m")
+                print(f"\033[1;31mInvalid choice. Enter 0-{max_display-1}, '<#>p', 'v [#]', 't [win]', 'o', 'z', '/new search', 'r', or 'q'.\033[0m")
 
 if __name__ == "__main__":
     main()

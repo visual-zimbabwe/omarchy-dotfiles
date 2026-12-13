@@ -7,7 +7,7 @@
       "name": "default",
       "fallback": "dwindle",
       "assignments": {
-        "1": "golden",
+        "1": "custom",
         "2": "even",
         "3": "two-rows-four-columns",
         "4": "two-rows-four-columns",
