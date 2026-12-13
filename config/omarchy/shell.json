@@ -44,13 +44,6 @@
               "zone": "America/New_York"
             },
             {
-              "lat": 38.89511,
-              "lon": -77.03637,
-              "name": "Washington D.C.",
-              "region": "District of Columbia, US",
-              "zone": "America/New_York"
-            },
-            {
               "lat": 53.48095,
               "lon": -2.23743,
               "name": "Manchester",
@@ -124,9 +117,6 @@
           "id": "juwimana.bisvo"
         },
         {
-          "id": "bjarneo.workspace-layout"
-        },
-        {
           "id": "jankeesvw.notification-center"
         },
         {
@@ -137,6 +127,9 @@
         },
         {
           "id": "omarchy.network"
+        },
+        {
+          "id": "omarchy.mv7plus"
         },
         {
           "id": "omarchy.audio"
@@ -158,6 +151,9 @@
   "disabledPlugins": [
     "omarchy.lock"
   ],
+  "dock": {
+    "visibility": "hidden"
+  },
   "idle": {
     "lock": 43200,
     "screensaver": 3600

@@ -36,5 +36,10 @@ o.window({ title = "^Omafinance Alerts$" }, {
   size = { 660, 760 },
 })
 
--- Added by the Omarchy Workspace Layout plugin: registers its Lua tiling layouts.
-do local path = (os.getenv("XDG_CONFIG_HOME") or os.getenv("HOME") .. "/.config") .. "/hypr/omarchy-workspace-layout.lua"; local file = io.open(path, "r"); if file then file:close(); dofile(path) end end
+-- Workaround for omacom/omaview#26 & #63: Omaview 0.1.2 uses
+-- Screen.desktopAvailableWidth/Height (combined virtual desktop across all
+-- monitors), causing it to overflow on stacked multi-monitor setups. Cap its
+-- max size to 80% of the active monitor until the upstream fix lands.
+o.window("omaview", {
+  max_size = "monitor_w*0.8 monitor_h*0.8",
+})
